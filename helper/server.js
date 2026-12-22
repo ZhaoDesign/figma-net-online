@@ -4,8 +4,8 @@ const dns = require("node:dns");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { execFile } = require("node:child_process");
 const { URL } = require("node:url");
-const sudo = require("sudo-prompt");
 
 const PORT = Number(process.env.FIGMA_NET_PORT || 47821);
 const VERSION = "0.1.0";
@@ -131,6 +131,22 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
+function appleScriptQuote(value) {
+  return `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function runElevated(command, callback) {
+  if (process.platform === "darwin") {
+    const script = `do shell script ${appleScriptQuote(command)} with administrator privileges`;
+    return execFile("/usr/bin/osascript", ["-e", script], callback);
+  }
+  if (process.platform === "win32") {
+    const script = `Start-Process cmd.exe -Verb RunAs -Wait -ArgumentList '/d','/c',${appleScriptQuote(command)}`;
+    return execFile("powershell.exe", ["-NoProfile", "-Command", script], callback);
+  }
+  return execFile("pkexec", ["sh", "-c", command], callback);
+}
+
 function writeHosts(content) {
   const file = hostsPath();
   try {
@@ -145,7 +161,7 @@ function writeHosts(content) {
     ? `cmd.exe /c copy /Y ${shellQuote(tempFile)} ${shellQuote(file)}`
     : `/bin/cp ${shellQuote(tempFile)} ${shellQuote(file)}`;
   return new Promise((resolve, reject) => {
-    sudo.exec(command, { name: "Figma Net Online" }, (error, stdout, stderr) => {
+    runElevated(command, (error, stdout, stderr) => {
       try { fs.unlinkSync(tempFile); } catch {}
       if (error) return reject(new Error(stderr?.trim() || error.message || "管理员授权失败"));
       resolve();
@@ -162,11 +178,41 @@ function resolveWithServer(hostname, server) {
   return resolver.resolve4(hostname);
 }
 
+function resolveWithDoh(hostname) {
+  return new Promise((resolve) => {
+    const query = new URL(`https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=A`);
+    const request = https.get(query, {
+      headers: { Accept: "application/dns-json", "User-Agent": "FigmaNetOnline/0.1" },
+      timeout: 5000,
+    }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => { body += chunk; });
+      response.on("end", () => {
+        try {
+          const payload = JSON.parse(body);
+          resolve((payload.Answer || []).filter((item) => item.type === 1).map((item) => item.data));
+        } catch {
+          resolve([]);
+        }
+      });
+    });
+    request.once("error", () => resolve([]));
+    request.once("timeout", () => { request.destroy(); resolve([]); });
+  });
+}
+
+function isFakeIp(ip) {
+  return /^198\.18\.(?:\d{1,3})\.(?:\d{1,3})$/.test(ip);
+}
+
 async function resolveCandidates(hostname, dnsList) {
   const responses = await Promise.all(dnsList.map(async (server) => {
     try { return await resolveWithServer(hostname, server.ip); } catch { return []; }
   }));
-  return [...new Set(responses.flat().filter((ip) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)))];
+  let candidates = [...new Set(responses.flat().filter((ip) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) && !isFakeIp(ip)))];
+  if (!candidates.length) candidates = [...new Set((await resolveWithDoh(hostname)).filter((ip) => /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)))];
+  return candidates;
 }
 
 function requestByIp(urlString, ip, timeout = 5500) {
@@ -175,13 +221,12 @@ function requestByIp(urlString, ip, timeout = 5500) {
     const parsed = new URL(urlString);
     const request = https.request({
       protocol: parsed.protocol,
-      hostname: parsed.hostname,
+      hostname: ip,
       port: parsed.port || 443,
       path: `${parsed.pathname}${parsed.search}`,
       method: "GET",
       servername: parsed.hostname,
-      lookup(_hostname, _options, callback) { callback(null, ip, 4); },
-      headers: { "User-Agent": "FigmaNetOnline/0.1", Accept: "*/*" },
+      headers: { Host: parsed.hostname, "User-Agent": "FigmaNetOnline/0.1", Accept: "*/*" },
       timeout,
     }, (response) => {
       response.resume();
